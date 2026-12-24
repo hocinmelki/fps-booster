@@ -1,5 +1,5 @@
 """منطق التحسين والمراقبة. كل تغيير يُحفظ قبل تطبيقه ليمكن التراجع عنه."""
-import ctypes, csv, getpass, json, logging, os, re, shutil, subprocess, sys, threading, urllib.request
+import ctypes, csv, getpass, json, logging, os, re, shutil, subprocess, sys, threading, time, urllib.request
 from collections import deque
 from pathlib import Path
 import psutil
@@ -35,13 +35,29 @@ def user_processes():
         if not exe or exe.startswith(windir) or name in PROTECTED or p.pid == os.getpid(): continue
         yield p
 
-def background(target_name, emulator, min_mb=150):
-    out = []
-    for p in user_processes():
-        n = p.info["name"].lower()
-        if n == target_name.lower() or (emulator and n.startswith(EMULATOR)): continue
+# ألعاب ومحاكيات لا تُخفض أولويتها أبداً (أضف لعبتك هنا)
+GAMES = ("gta5", "gtav", "freefire", "valorant", "cs2", "fortniteclient", "r5apex", "tslgame",
+         "league of legends", "rocketleague", "minecraft", "javaw", "robloxplayer", "fifa", "fc2")
+NO_AUTO = ("discord", "chrome", "msedge", "firefox", "brave", "opera", "wand", "steam",
+           "whatsapp", "fdm", "cloudflare", "obs")
+def is_game(name): return name.lower().startswith(EMULATOR + GAMES)
+
+def groups(seconds=1.0):
+    """كل برنامج مرة واحدة: مجموع ذاكرة ومعالج جميع عملياته."""
+    procs = list(user_processes())
+    for p in procs:
+        try: p.cpu_percent(None)
+        except psutil.Error: pass
+    time.sleep(seconds)
+    out = {}
+    for p in procs:
+        try: cpu = p.cpu_percent(None) / psutil.cpu_count()
+        except psutil.Error: continue
         mem = p.info["memory_info"]
-        if mem and mem.rss > min_mb * 1024 * 1024: out.append(p)
+        g = out.setdefault(p.info["name"], {"procs": [], "mb": 0, "cpu": 0.0})
+        g["procs"].append(p)
+        g["mb"] += (mem.rss if mem else 0) // 1048576
+        g["cpu"] += cpu
     return out
 
 def active_plan():
@@ -76,14 +92,15 @@ def high_power(state):
     except Exception as e:
         return f"خطأ في خطة الطاقة: {e}"
 
-def focus(target, level, others, trim):
+def focus(targets, level, others, trim):
     state, log = load_state(), []
     log.append(high_power(state))
-    if target:
-        ok = set_priority(target, level, state)
-        log.append("تم رفع أولوية البرنامج" if ok else "رُفض تغيير الأولوية (صلاحيات أو حماية ضد الغش)")
+    ok = sum(set_priority(p, level, state) for p in targets)
+    log.append(f"رُفعت أولوية {ok} من {len(targets)} عملية للبرنامج" if ok else
+               "رُفض تغيير الأولوية (صلاحيات أو حماية ضد الغش)")
     done = 0
     for p in others:
+        if is_game(p.info['name']): continue
         if not set_priority(p, psutil.BELOW_NORMAL_PRIORITY_CLASS, state): continue
         done += 1
         if trim:
@@ -118,7 +135,7 @@ def restore_point():
 
 def sensors():
     d = {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory().percent,
-         "gpu": None, "cpu_t": None, "gpu_t": None}
+         "gpu": None, "cpu_t": None, "gpu_t": None, "src": {}}
     try:  # LibreHardwareMonitor: Options > Remote Web Server > Run
         def walk(n):
             yield n
@@ -129,49 +146,76 @@ def sensors():
                 num = re.match(r"[\d.,]+", n.get("Value", ""))
                 if not num: continue
                 v = float(num.group(0).replace(",", "."))
-                if "cpu" in sid and "/temperature/" in sid: d["cpu_t"] = max(v, d["cpu_t"] or 0)
-                elif "gpu" in sid and "/temperature/" in sid and "Core" in text: d["gpu_t"] = v
-                elif "gpu" in sid and "/load/" in sid and text == "GPU Core": d["gpu"] = v
+                if "cpu" in sid and "/temperature/" in sid: d["cpu_t"] = max(v, d["cpu_t"] or 0); d["src"]["cpu_t"] = "LHM"
+                elif "gpu" in sid and "/temperature/" in sid and "Core" in text: d["gpu_t"] = v; d["src"]["gpu_t"] = "LHM"
+                elif "gpu" in sid and "/load/" in sid and text == "GPU Core": d["gpu"] = v; d["src"]["gpu"] = "LHM"
     except Exception: pass
     if shutil.which("nvidia-smi"):
         try:
             r = run(["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
                      "--format=csv,noheader,nounits"], 3)
             d["gpu"], d["gpu_t"] = map(float, r.stdout.splitlines()[0].split(","))
+            d["src"].update(gpu="nvidia-smi", gpu_t="nvidia-smi")
         except Exception: pass
     return d
 
 class FPSMeter:
-    """يقرأ زمن الإطارات من Intel PresentMon (يحتاج صلاحيات مسؤول)."""
-    def __init__(self): self.proc, self.frames = None, deque(maxlen=120)
+    """يقرأ زمن الإطارات من Intel PresentMon بمقاييس v1 (يحتاج صلاحيات مسؤول)."""
+    def __init__(self):
+        self.proc, self.frames, self.error = None, deque(maxlen=60000), "اضغط START FOCUS لبدء القياس"
 
     def start(self, pid):
         self.stop()
         base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
         exe = base / "PresentMon.exe"
-        if not exe.exists(): return "FPS: ضع PresentMon.exe بجانب التطبيق"
-        if not is_admin(): return "FPS: شغّل التطبيق كمسؤول"
-        self.proc = subprocess.Popen([str(exe), "--process_id", str(pid), "--output_stdout",
-            "--stop_existing_session", "--terminate_on_proc_exit", "--session_name", "FPSBoosterPro"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, creationflags=NOWIN)
-        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
-        return "بدأ قياس FPS"
+        if not exe.exists(): self.error = f"ضع PresentMon.exe في {base}"
+        elif not is_admin(): self.error = "شغّل التطبيق كمسؤول"
+        else:
+            self.error = "بانتظار الإطارات: اجعل اللعبة ظاهرة على الشاشة"
+            try:
+                self.proc = subprocess.Popen([str(exe), "--process_id", str(pid), "--output_stdout",
+                    "--v1_metrics", "--stop_existing_session", "--terminate_on_proc_exit",
+                    "--session_name", "FPSBoosterPro"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, errors="ignore", creationflags=NOWIN)
+                threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+                threading.Thread(target=self._errors, args=(self.proc,), daemon=True).start()
+            except OSError as e: self.error = f"تعذر تشغيل PresentMon: {e}"
+        return "FPS: " + self.error
+
+    def _errors(self, proc):
+        for line in proc.stderr:
+            if line.strip() and proc is self.proc:
+                self.error = "PresentMon: " + line.strip()
+                logging.info(self.error)
 
     def _read(self, proc):
-        col = None
+        col = chain = None
         for row in csv.reader(proc.stdout):
             if col is None:
                 low = [c.lower() for c in row]
-                col = next((low.index(k) for k in ("msbetweenpresents", "frametime") if k in low), None)
+                if "msbetweenpresents" in low:
+                    col = low.index("msbetweenpresents")
+                    chain = low.index("swapchainaddress") if "swapchainaddress" in low else None
                 continue
-            try: self.frames.append(float(row[col]))
+            try:
+                ms = float(row[col])
+                if ms > 0 and proc is self.proc:
+                    self.frames.append((time.monotonic(), ms, row[chain] if chain is not None else ""))
             except (ValueError, IndexError): pass
 
-    def fps(self):
-        f = list(self.frames)
-        return 1000 * len(f) / sum(f) if f and sum(f) else None
+    def stats(self, seconds):
+        """(FPS المتوسط، 1% Low، زمن الإطار ms) لأنشط سطح عرض، أو None."""
+        since = time.monotonic() - seconds
+        chains = {}
+        for t, ms, ch in list(self.frames):
+            if t >= since: chains.setdefault(ch, []).append(ms)
+        if not chains: return None
+        f = sorted(max(chains.values(), key=len), reverse=True)
+        worst = f[:max(1, len(f) // 100)]
+        mean = sum(f) / len(f)
+        return 1000 / mean, 1000 * len(worst) / sum(worst), mean
 
     def stop(self):
-        if self.proc: self.proc.terminate()
-        self.proc = None
+        proc, self.proc = self.proc, None
+        if proc: proc.terminate()
         self.frames.clear()
